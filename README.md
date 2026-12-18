@@ -57,7 +57,7 @@ Works on glibc and musl. On busybox systems such as Alpine you still need
 
 Designed and written by **Claude** (Opus 5.5, an AI model by Anthropic) in a
 Claude Code session. It started as a fix for a camera that wouldn't show up in
-a file manager on Gentoo, and grew into a general tool. A human user
+a file manager on Gentoo, and grew into a general tool. [@Zan-XX](https://github.com/Zan-XX)
 requested, tested and published it on real hardware.
 
 ## License
