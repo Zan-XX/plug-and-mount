@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# automount: opens anything you plug in, so it shows up in your file manager
+# without running udisksctl by hand. Meant for barebones distros and desktops
+# whose own automounting is missing or broken.
+#
+#   - USB sticks, SD cards, external drives, data CDs/DVDs/Blu-rays:
+#       mounted by udisks under /run/media/$USER (or /media/$USER)
+#   - Encrypted drives (LUKS, BitLocker): asks for the password, then mounts
+#   - Music CDs: tracks appear as .wav files under /run/user/$UID/gvfs
+#   - Phones (MTP), cameras (PTP), iPhones/iPads (AFC):
+#       mounted by gvfs under /run/user/$UID/gvfs
+# Anything that can't be opened gets a desktop notification saying why.
+# Internal disks are never touched.
+#
+# Usage:  automount           run (normally started at login by install.sh)
+#         automount --check   list what this system has and what's missing
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Service managers that start us at login (OpenRC user services, some systemd
+# setups, runit, s6...) may not pass on the desktop's environment. Opening
+# drives doesn't need it, but password windows, notifications and gvfs do, so
+# look for the running session ourselves whenever those are used.
+use_session() {
+    local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} s
+    [ -n "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=$rt
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$rt/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus"
+    fi
+    if [ -z "$WAYLAND_DISPLAY" ] || [ ! -S "$rt/$WAYLAND_DISPLAY" ]; then
+        for s in "$rt"/wayland-[0-9]*; do
+            case $s in *.lock) continue ;; esac
+            [ -S "$s" ] && { export WAYLAND_DISPLAY=${s##*/}; break; }
+        done
+    fi
+    if [ -z "$DISPLAY" ]; then
+        # Prefer a display we own (Xwayland, startx), then a root-owned one
+        # (classic Xorg); never another user's, e.g. the login screen's.
+        for s in /tmp/.X11-unix/X[0-9]*; do
+            [ -S "$s" ] && [ -O "$s" ] && { export DISPLAY=":${s##*/X}"; break; }
+        done
+        [ -z "$DISPLAY" ] && for s in /tmp/.X11-unix/X[0-9]*; do
+            [ -S "$s" ] && [ "$(stat -c %u "$s" 2>/dev/null)" = 0 ] && {
+                export DISPLAY=":${s##*/X}"; break; }
+        done
+        [ -n "$DISPLAY" ] && [ -z "$XAUTHORITY" ] && [ -f "$HOME/.Xauthority" ] && \
+            export XAUTHORITY="$HOME/.Xauthority"
+    fi
+}
+
+STATE=${XDG_RUNTIME_DIR:-/tmp/automount-$(id -u)}/automount
+
+# --- dependency check -------------------------------------------------------
+
+find_gvfs() {  # find_gvfs NAME -> path of a gvfs helper binary, if installed
+    find /usr/libexec /usr/lib /usr/lib64 /usr/local/libexec -maxdepth 3 \
+        -name "$1" -type f 2>/dev/null | head -1
+}
+
+PROMPTERS="pinentry-qt pinentry-qt5 pinentry-gnome3 pinentry-gtk-2 pinentry-gtk pinentry-fltk zenity kdialog yad"
+
+check() {
+    local ok="  ok  " miss="  --  " p found
+    echo "Required (drives won't open without these):"
+    have lsblk      && echo "$ok lsblk"      || echo "$miss lsblk        -> install util-linux"
+    have udisksctl  && echo "$ok udisksctl"  || echo "$miss udisksctl    -> install udisks2"
+    if have busctl || have gdbus || have dbus-send; then
+        if udisksctl status >/dev/null 2>&1; then echo "$ok udisks daemon running"
+        else echo "$miss udisks daemon -> not running / not reachable (needs dbus + polkit)"; fi
+    fi
+    echo
+    echo "Recommended:"
+    have udevadm    && echo "$ok udevadm (instant detection)" \
+                    || echo "$miss udevadm      -> without it, devices are noticed by polling every 2s"
+    have notify-send && echo "$ok notify-send (error messages)" \
+                    || echo "$miss notify-send  -> install libnotify (and a notification daemon, e.g. dunst/mako)"
+    found=""
+    for p in $PROMPTERS; do have "$p" && { found=$p; break; }; done
+    [ -n "$found" ] && echo "$ok password window: $found" \
+                    || echo "$miss password window -> install pinentry-qt (or zenity / kdialog / yad) for encrypted drives"
+    echo
+    echo "Phones, cameras, music CDs (gvfs):"
+    have gio && echo "$ok gio" || echo "$miss gio          -> install glib + gvfs"
+    for p in gvfsd-fuse:"the folder file managers read (gvfs 'fuse')" \
+             gvfsd-mtp:"Android phones (gvfs 'mtp')" \
+             gvfsd-gphoto2:"cameras (gvfs 'gphoto2')" \
+             gvfsd-afc:"iPhones/iPads (gvfs 'afc' / 'ios')" \
+             gvfsd-cdda:"music CDs (gvfs 'cdda')"; do
+        [ -n "$(find_gvfs "${p%%:*}")" ] && echo "$ok ${p%%:*}" \
+                                        || echo "$miss ${p%%:*}  -> ${p#*:}"
+    done
+    echo
+    echo "Starting at login:"
+    if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+        echo "$ok systemd user services"
+    elif have rc-update && rc-update --user show >/dev/null 2>&1; then
+        echo "$ok OpenRC user services"
+    else
+        echo "  ..   no user service manager found; using desktop autostart / your WM's startup config"
+    fi
+    echo
+    echo "Usually built into the kernel; add these if a disk type won't open:"
+    echo "        exfatprogs, ntfs-3g (Windows drives), dosfstools; apfs-fuse (Mac drives)"
+}
+
+if [ "$1" = --check ]; then check; exit 0; fi
+
+# --- startup ----------------------------------------------------------------
+
+log() { echo "$*"; }
+
+notify() {  # notify TITLE BODY
+    use_session
+    have notify-send && notify-send -a "Automount" -i drive-removable-media "$1" "$2" 2>/dev/null
+    log "$1: $2"
+}
+
+have lsblk && have udisksctl || {
+    notify "Automount can't run" "It needs lsblk (util-linux) and udisksctl (udisks2). Run 'automount --check'."
+    exit 1
+}
+
+mkdir -p "$STATE"
+# Only one copy at a time (it may be started both by systemd and by autostart).
+exec 9>"$STATE/lock"
+if ! flock -n 9; then
+    log "another copy is running; waiting to take over if it stops"
+    flock 9
+    log "taking over"
+fi
+rm -f "$STATE"/*@*
+
+# Remember devices we already gave up on (or are prompting for), so the many
+# "change" events a device fires don't repeat the same prompt or error.
+key_for()  { echo "$STATE/$(basename "$1")@$(lsblk -dno UUID "$1" 2>/dev/null | tr -d ' ')"; }
+seen()     { [ -e "$(key_for "$1")" ]; }
+mark()     { touch "$(key_for "$1")"; }
+forget()   { rm -f "$STATE/$(basename "$1")"@*; }
+
+describe() {  # a readable name for messages, e.g. "SanDisk Ultra (sdb1)"
+    local dev=$1 label model
+    label=$(lsblk -dno LABEL "$dev" 2>/dev/null)
+    model=$(lsblk -dno MODEL "/dev/$(lsblk -dno PKNAME "$dev" 2>/dev/null)" 2>/dev/null)
+    echo "${label:-${model:-drive}} (${dev#/dev/})" | sed 's/  */ /g'
+}
+
+do_mount() {
+    local dev=$1 out
+    out=$(udisksctl mount --no-user-interaction -b "$dev" 2>&1)
+    if [ $? -eq 0 ]; then
+        log "$out"
+    else
+        mark "$dev"
+        out=$(echo "$out" | grep -o 'Error[^:]*: .*' | sed 's/^[^:]*: //' | head -1)
+        notify "Couldn't open $(describe "$dev")" "${out:-udisks could not mount it.}"
+    fi
+}
+
+# --- encrypted drives -------------------------------------------------------
+
+ask_password() {  # ask_password DESCRIPTION [ERROR] -> password on stdout; fails if cancelled
+    local desc=$1 err=$2 p reply
+    use_session
+    for p in $PROMPTERS; do have "$p" && break; p=""; done
+    case "$p" in
+        pinentry-*)
+            reply=$( {
+                echo "SETTITLE Encrypted drive"
+                echo "SETDESC $desc"
+                echo "SETPROMPT Password:"
+                echo "SETOK Unlock"
+                [ -n "$err" ] && echo "SETERROR $err"
+                echo "GETPIN"
+                echo "BYE"
+            } | "$p" 2>/dev/null ) || return 1
+            reply=$(echo "$reply" | sed -n 's/^D //p')
+            [ -n "$reply" ] || return 1
+            printf '%b' "${reply//%/\\x}"   # pinentry percent-encodes %, CR, LF
+            ;;
+        zenity)  zenity --password --title="Encrypted drive${err:+ – $err}" 2>/dev/null ;;
+        kdialog) kdialog --title "Encrypted drive" --password "${err:+$err
+}$desc" 2>/dev/null ;;
+        yad)     yad --entry --hide-text --title="Encrypted drive" \
+                     --text="${err:+$err\n}$desc" 2>/dev/null ;;
+        *)
+            notify "Can't ask for the password" "Install pinentry-qt, zenity, kdialog or yad so encrypted drives can be unlocked."
+            return 1 ;;
+    esac
+}
+
+unlock_and_mount() {
+    local dev=$1 name pw err="" out clear
+    name=$(describe "$dev")
+    mark "$dev"  # one prompt at a time per drive
+    for _ in 1 2 3; do
+        pw=$(ask_password "Type the password to open $name." "$err") || {
+            log "unlock of $dev cancelled"; return; }
+        [ -n "$pw" ] || { log "unlock of $dev cancelled"; return; }
+        out=$(printf '%s' "$pw" | udisksctl unlock --no-user-interaction -b "$dev" --key-file /dev/stdin 2>&1)
+        pw=""
+        clear=$(echo "$out" | sed -n 's/^Unlocked .* as \(\/dev\/[^ .]*\)\.*$/\1/p')
+        if [ -n "$clear" ]; then
+            log "$out"
+            sleep 1
+            do_mount "$clear"
+            return
+        fi
+        err="Wrong password, try again."
+    done
+    notify "Couldn't unlock $name" "The password was wrong three times. Unplug and replug it to try again."
+}
+
+# --- drives, cards, discs ---------------------------------------------------
+
+mount_block() {
+    local dev=$1 fstype hotplug mnt
+    [ -b "$dev" ] || return
+    hotplug=$(lsblk -dno HOTPLUG "$dev" 2>/dev/null | tr -d ' ')
+    [ "$hotplug" = 1 ] || return             # internal disks: never
+    mnt=$(lsblk -dno MOUNTPOINTS "$dev" 2>/dev/null || lsblk -dno MOUNTPOINT "$dev" 2>/dev/null)
+    [ -n "$mnt" ] && return                  # already open
+    # A drive with partitions is opened through its partitions instead.
+    [ "$(lsblk -dno TYPE "$dev")" = disk ] && \
+        [ "$(lsblk -nro NAME "$dev" 2>/dev/null | wc -l)" -gt 1 ] && return
+    seen "$dev" && return
+    fstype=$(lsblk -dno FSTYPE "$dev" 2>/dev/null)
+    case "$fstype" in
+        crypto_LUKS|BitLocker)
+            # Already unlocked if it has an opened child device.
+            [ "$(lsblk -nro NAME "$dev" | wc -l)" -gt 1 ] && return
+            unlock_and_mount "$dev" 9>&- 8<&- & ;;
+        swap|LVM2_member|linux_raid_member) ;;
+        "")
+            # Music CDs have no filesystem; gvfs shows their tracks instead.
+            [[ $dev == /dev/sr* ]] && mount_audio_cd "$dev" ;;
+        apfs)
+            mark "$dev"
+            notify "Can't open $(describe "$dev")" "It's a Mac (APFS) drive. Install apfs-fuse to read it." ;;
+        *)
+            do_mount "$dev" ;;
+    esac
+}
+
+mount_audio_cd() {
+    local dev=$1 name=${1#/dev/} tracks drive
+    drive=$(udisksctl info -b "$dev" 2>/dev/null | sed -n "s/.*Drive: *'.*\/\(.*\)'/\1/p")
+    tracks=$(udisksctl info -d "$drive" 2>/dev/null | awk '/OpticalNumAudioTracks:/ {print $2}')
+    [ "${tracks:-0}" -gt 0 ] || return
+    seen "$dev" && return
+    if ! have gio; then
+        mark "$dev"
+        notify "Can't open the music CD" "Install gvfs (with CD audio support) to see its tracks."
+        return
+    fi
+    use_session
+    [ -d "/run/user/$(id -u)/gvfs/cdda:host=$name" ] && return
+    gio mount "cdda://$name/" >/dev/null 2>&1 && log "opened audio CD cdda://$name ($tracks tracks)"
+}
+
+mount_all_block() {
+    local dev
+    for dev in $(lsblk -nrpo NAME); do mount_block "$dev"; done
+}
+
+# --- phones, cameras, iPhones -----------------------------------------------
+
+gvfs_dir() {
+    # mtp://HOST/ -> /run/user/UID/gvfs/mtp:host=HOST
+    local uri=$1 scheme=${1%%://*} host=${1#*://}
+    host=${host%%/*}
+    echo "/run/user/$(id -u)/gvfs/$scheme:host=$host"
+}
+
+mount_phones_cameras() {
+    # Every MTP/PTP/AFC device gvfs knows about. A phone that was locked when
+    # it connected shows up empty and stays that way, so an empty one is
+    # closed and reopened; the caller keeps retrying while it gets unlocked.
+    have gio || return
+    use_session
+    local uri dir
+    gio mount -li 2>/dev/null \
+        | sed -nE 's#.*activation_root=((mtp|gphoto2|afc)://[^ ]*).*#\1#p' \
+        | sort -u \
+        | while read -r uri; do
+            dir=$(gvfs_dir "$uri")
+            if [ -d "$dir" ]; then
+                [ -n "$(timeout 10 ls -A "$dir" 2>/dev/null)" ] && continue
+                gio mount -u "$uri" >/dev/null 2>&1
+                sleep 1
+            fi
+            gio mount "$uri" >/dev/null 2>&1 && log "opened $uri"
+        done
+}
+
+phone_retries() {
+    # Phones need a moment (and to be unlocked / set to File transfer /
+    # "Trust this computer"), so check a few times over about a minute.
+    # Not more often: each retry resets the phone's connection, which can
+    # cancel its prompt.
+    for _ in 1 2 3 4; do sleep 15; mount_phones_cameras; done 9>&- 8<&- &
+}
+
+# --- main -------------------------------------------------------------------
+
+# Open whatever is already plugged in at login.
+mount_all_block
+mount_phones_cameras
+
+if have udevadm; then
+    # React to new devices as they appear.
+    # udevadm must not inherit the lock (fd 9), and must stop when we do.
+    exec 8< <(exec udevadm monitor --udev --subsystem-match=block \
+                  --subsystem-match=usb/usb_device 9>&-)
+    monitor_pid=$!
+    trap 'kill $monitor_pid 2>/dev/null' EXIT
+    trap 'exit 0' TERM INT HUP
+    while read -r src _ action path kind <&8; do
+        [ "$src" = UDEV ] || continue
+        case "$action $kind" in
+            "add (block)"|"change (block)")
+                sleep 1
+                mount_block "/dev/${path##*/}" ;;
+            "remove (block)")
+                forget "/dev/${path##*/}" ;;
+            "add (usb)")
+                phone_retries ;;
+        esac
+    done
+else
+    # No udev (e.g. busybox mdev systems): look for changes every 2 seconds.
+    log "udevadm not found; polling for devices"
+    snap_block() { lsblk -nrpo NAME,FSTYPE,SIZE 2>/dev/null; }
+    snap_usb()   { ls /sys/bus/usb/devices 2>/dev/null; }
+    old_block=$(snap_block); old_usb=$(snap_usb)
+    while sleep 2; do
+        new_block=$(snap_block); new_usb=$(snap_usb)
+        if [ "$new_block" != "$old_block" ]; then
+            # Forget devices that went away, then open whatever is new.
+            for f in "$STATE"/*@*; do
+                [ -e "$f" ] || continue
+                d=$(basename "$f"); d=${d%%@*}
+                [ -b "/dev/$d" ] || rm -f "$f"
+            done
+            mount_all_block
+        fi
+        [ -n "$(comm -13 <(echo "$old_usb" | sort) <(echo "$new_usb" | sort))" ] && phone_retries
+        old_block=$new_block; old_usb=$new_usb
+    done
+fi
